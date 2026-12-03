@@ -40,7 +40,7 @@ as soon as you plug it in.
   playing with its cover, Philips Hue lights, your calendar with Join buttons,
   CPU/memory/GPU/network graphs, a kill switch for the app in focus, GitHub Actions
   runs and pull requests, the streams and load of your Plex server, your TrueNAS
-  pools, disks, alerts, apps and running jobs, the weather under the large clocks, a volume bar,
+  pools, disks, alerts, apps and running jobs, your qBittorrent downloads and seeds, the weather under the large clocks, a volume bar,
   an audio device picker, a clock and a lock screen (see [Computer agent](#computer-agent)).
 - **Standby screen** while the computer sleeps; the pad reconnects by itself
   when it wakes up.
@@ -250,7 +250,14 @@ them to the Car Thing **over the USB cable** (`adb forward`; no network):
   waits for its threshold). Below the disks: the TrueNAS version (and a newer one when
   it is out, in the warning color), uptime, load, cores and memory. It refreshes every
   10 seconds while on screen, every minute otherwise (see [Connecting
-  TrueNAS](#connecting-truenas)).
+  TrueNAS](#connecting-truenas)). With a qBittorrent client, tabs at the top switch
+  between TrueNAS and **Torrents**: what downloads (progress, size, time left, speed,
+  seeds and peers, with a bar), what seeds (upload speed or Idle, ratio and size), the
+  download and upload speeds with a graph and the totals since qBittorrent started, and
+  how many torrents there are, with how many have errors. The Torrents tab shows how
+  many download, and the NAS page remembers the tab you picked. Torrents refresh every 3
+  seconds while on screen, every 30 seconds otherwise (see [Connecting
+  qBittorrent](#connecting-qbittorrent)).
 - **Volume and audio devices:** when the volume or mute changes (the dial, the Mute
   tile, your keyboard), a volume bar shows at the top for a moment. The Media page
   header shows the current output (with the time, a short date and the weather); tap it
@@ -428,6 +435,30 @@ self-signed certificate for that address only. The agent only reads (system info
 disk temperatures, alerts, apps, running jobs). The key carries the rights of the user
 who made it, so for read-only access, make it as a user in the read-only administrators
 group. Keep `truenas.txt` to yourself.
+
+### Connecting qBittorrent
+
+The agent reads qBittorrent through the API of its Web UI. qBittorrent can run on the
+computer, on a NAS (for example as a TrueNAS app), or on another computer on the local
+network.
+
+1. In qBittorrent, open **Tools → Options → Web UI** and turn on the Web UI. Note its
+   port. (For a TrueNAS app, the port is in the app's **Web Portal** address.)
+2. Create `qbittorrent.txt` next to `calendars.txt` with the Web UI's address on the
+   first line:
+
+   ```
+   192.168.1.30:8080
+   ```
+
+3. If the Web UI asks for a sign-in, put the user name on the second line and the
+   password on the third. If the Web UI skips the sign-in for your local network
+   (**Bypass authentication for clients in whitelisted IP subnets**), the agent needs
+   neither.
+
+The Torrents tab shows up on the NAS page within 30 seconds; no restart needed. The
+agent only reads (the speeds and the list of torrents). If `qbittorrent.txt` holds a
+password, keep it to yourself.
 
 ### Adding the weather
 
