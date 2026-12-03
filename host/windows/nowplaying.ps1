@@ -3,8 +3,8 @@ thingdeck agent for Windows.
 
 Sends the Car Thing the computer's time (for its clock) and lock state, system stats
 (CPU, memory, GPU, network), the focused app, the volume and audio devices, the
-calendars listed in calendars.txt next to the log, the Plex server in plex.txt and the TrueNAS
-server in truenas.txt next to
+calendars listed in calendars.txt next to the log, the Plex server in plex.txt, the TrueNAS
+server in truenas.txt and the qBittorrent client in qbittorrent.txt next to
 the log, and what is playing in the system
 media session (the same one Windows shows in its media flyout: Spotify, browsers,
 Media Player, ...), over USB through `adb forward`. It also opens meeting links,
@@ -625,6 +625,7 @@ function Show-Panel([string]$widget) {
         'github' { $script:gitHubFetched = [DateTime]::MinValue }
         'plex' { $script:plexNext = [DateTime]::MinValue }
         'truenas' { $script:nasNext = [DateTime]::MinValue }
+        'torrents' { $script:torrentsNext = [DateTime]::MinValue }
         'monitor' { $script:gpuAt = [DateTime]::MinValue }
         # The calendars come from Google and others: not more than twice a minute.
         'agenda' { if (((Get-Date) - $script:calendarFetched).TotalSeconds -ge 30) { $script:calendarFetched = [DateTime]::MinValue } }
@@ -1445,6 +1446,104 @@ function Update-TrueNas {
     $script:nasSentAt = Get-Date
 }
 
+# --- qBittorrent. A qBittorrent client with its Web UI on: what downloads and what seeds,
+# through its Web API (/api/v2). qbittorrent.txt next to the log holds the Web UI's address on
+# the first line (192.168.1.20:8080, or http://192.168.1.20:8080), and a user name and password
+# on the next two, for a Web UI that asks for a sign-in.
+$QbittorrentFile = Join-Path (Split-Path $LogFile) 'qbittorrent.txt'
+$TorrentsDown = @('downloading', 'forcedDL', 'metaDL', 'forcedMetaDL', 'stalledDL', 'queuedDL', 'checkingDL', 'allocating', 'pausedDL', 'stoppedDL')
+$TorrentsSeed = @('uploading', 'forcedUP', 'stalledUP', 'queuedUP', 'checkingUP')
+$TorrentsDone = @('pausedUP', 'stoppedUP')           # complete and stopped: counted, not listed
+$TorrentsError = @('error', 'missingFiles')
+$TorrentRows = 40                                   # rows per list the Car Thing gets
+$qbt = @{ server = $null; user = $null; password = $null }
+$qbtSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession; $qbtVersion = $null
+$torrentsNext = [DateTime]::MinValue
+$torrentsSent = $null; $torrentsSentAt = [DateTime]::MinValue; $torrentsError = $null
+
+function Read-QbittorrentConfig {
+    $lines = @()
+    if (Test-Path $QbittorrentFile) { $lines = @(Get-Content $QbittorrentFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) }
+    $server = if ($lines.Count) { $lines[0].TrimEnd('/') } else { $null }
+    if ($server -and $server -notmatch '://') { $server = "http://$server" }
+    if ($server -and $server -match '^http://' -and $server -notmatch ':\d+$') { $server += ':8080' }
+    if ($server -ne $script:qbt.server) { $script:qbtSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession; $script:qbtVersion = $null }
+    $script:qbt = @{ server = $server; user = $(if ($lines.Count -gt 1) { $lines[1] } else { $null }); password = $(if ($lines.Count -gt 2) { $lines[2] } else { '' }) }
+}
+
+# One Web API call. When the Web UI asks for a sign-in (no session yet, or it expired), it
+# signs in once with the user name and password; the session keeps the cookie.
+function Invoke-Qbittorrent([string]$path) {
+    foreach ($attempt in 1, 2) {
+        try { return Invoke-RestMethod -Uri "$($script:qbt.server)/api/v2$path" -TimeoutSec 4 -WebSession $script:qbtSession }
+        catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            if (($code -ne 401 -and $code -ne 403) -or $attempt -eq 2) { throw }
+        }
+        if (-not $script:qbt.user) { throw 'qBittorrent asks for a sign-in: put the user name and password on lines 2 and 3 of qbittorrent.txt' }
+        $answer = Invoke-RestMethod -Uri "$($script:qbt.server)/api/v2/auth/login" -Method Post -TimeoutSec 4 -WebSession $script:qbtSession `
+            -Body @{ username = $script:qbt.user; password = $script:qbt.password }
+        if ("$answer".Trim() -ne 'Ok.') { throw 'qBittorrent refused the sign-in: check lines 2 and 3 of qbittorrent.txt' }
+    }
+}
+
+function Get-TorrentRow($t) {
+    $name = "$($t.name)"; $eta = [int64]$t.eta
+    [ordered]@{
+        name = $name.Substring(0, [Math]::Min(200, $name.Length)); state = $t.state; progress = [Math]::Round([double]$t.progress, 4)
+        size = [int64]$t.size; left = [int64]$t.amount_left; down = [int64]$t.dlspeed; up = [int64]$t.upspeed
+        eta = $(if ($eta -ge 0 -and $eta -lt 8640000) { $eta } else { $null }); ratio = [Math]::Round([double]$t.ratio, 2)
+        seeds = $t.num_seeds; peers = $t.num_leechs; category = $(if ($t.category) { $t.category } else { $null })
+    }
+}
+
+function Read-Torrents {
+    Read-QbittorrentConfig
+    if (-not $script:qbt.server) { return @{ state = 'none' } }
+    if (-not $script:qbtVersion) { $script:qbtVersion = "$(Invoke-Qbittorrent '/app/version')" }
+    $info = Invoke-Qbittorrent '/transfer/info'
+    $all = @(Invoke-Qbittorrent '/torrents/info')
+    # The busy ones first: downloading by speed, then by progress; seeding by upload speed.
+    $down = @($all | Where-Object { $TorrentsDown -contains $_.state } |
+        Sort-Object @{ e = { [int64]$_.dlspeed }; Descending = $true }, @{ e = { [double]$_.progress }; Descending = $true }, name)
+    $seed = @($all | Where-Object { $TorrentsSeed -contains $_.state } | Sort-Object @{ e = { [int64]$_.upspeed }; Descending = $true }, name)
+    @{
+        state = 'ok'; version = $script:qbtVersion
+        transfer = @{ down = [int64]$info.dl_info_speed; up = [int64]$info.up_info_speed; down_limit = [int64]$info.dl_rate_limit
+            up_limit = [int64]$info.up_rate_limit; downloaded = [int64]$info.dl_info_data; uploaded = [int64]$info.up_info_data
+            status = $info.connection_status }
+        counts = @{ total = $all.Count; downloading = $down.Count; seeding = $seed.Count
+            done = @($all | Where-Object { $TorrentsDone -contains $_.state }).Count
+            errors = @($all | Where-Object { $TorrentsError -contains $_.state }).Count }
+        downloading = @($down | Select-Object -First $TorrentRows | ForEach-Object { Get-TorrentRow $_ })
+        seeding = @($seed | Select-Object -First $TorrentRows | ForEach-Object { Get-TorrentRow $_ })
+    }
+}
+
+# Every 3 s while the NAS page shows its Torrents tab, else every 30 s; 30 s after an error.
+# Sends only changes, and at least every 10 s.
+function Update-Torrents {
+    if ((Get-Date) -lt $script:torrentsNext) { return }
+    $script:torrentsNext = (Get-Date).AddSeconds($(if (Test-Visible 'torrents') { 3 } else { 30 }))
+    try { $state = Read-Torrents }
+    catch {
+        $script:torrentsNext = (Get-Date).AddSeconds(30)
+        $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+        $message = $e.Message
+        if ($message -notmatch 'qbittorrent.txt') { $message = "$($script:qbt.server): $message" }
+        $state = @{ state = 'error'; error = $message }
+    }
+    if ($state.error -ne $script:torrentsError) {
+        $script:torrentsError = $state.error
+        if ($state.error) { Write-Log "qbittorrent: $($state.error)" }
+    }
+    $key = $state | ConvertTo-Json -Compress -Depth 4
+    if ($key -eq $script:torrentsSent -and ((Get-Date) - $script:torrentsSentAt).TotalSeconds -lt 10) { return }
+    Send-Json 'torrents' $state 4 | Out-Null
+    $script:torrentsSent = $key
+    $script:torrentsSentAt = Get-Date
+}
+
 # --- Weather, for the large clocks. weather.txt next to the log: a place on the first line
 # ("Paris", "Paris, France", or "48.85, 2.35"), and "fahrenheit" on a second line for °F.
 # Open-Meteo (open-meteo.com) needs no key; a name is looked up once with its geocoder.
@@ -1580,6 +1679,7 @@ while ($true) {
             $hueSent = $null; $hueFetched = [DateTime]::MinValue
             $plexSent = $null; $plexNext = [DateTime]::MinValue
             $nasSent = $null; $nasNext = [DateTime]::MinValue
+            $torrentsSent = $null; $torrentsNext = [DateTime]::MinValue
             $weatherSent = $null; $weatherNext = [DateTime]::MinValue
             $mixerSent = $null; $mixerSentAt = [DateTime]::MinValue
         }
@@ -1672,7 +1772,7 @@ while ($true) {
     # The volume four times a second between rounds, so the Car Thing's volume bar follows the dial.
     for ($tick = 0; $tick -lt 4; $tick++) {
         if ($tunnelUp) {
-            try { Update-Audio; Update-Mixer; Update-Hue; Update-Plex; Update-TrueNas; Update-Weather } catch { Write-Log "update failed: $($_.Exception.Message)"; $tunnelUp = $false }
+            try { Update-Audio; Update-Mixer; Update-Hue; Update-Plex; Update-TrueNas; Update-Torrents; Update-Weather } catch { Write-Log "update failed: $($_.Exception.Message)"; $tunnelUp = $false }
         }
         Start-Sleep -Milliseconds 250
     }
