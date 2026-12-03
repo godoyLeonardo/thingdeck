@@ -340,17 +340,18 @@ remembers nothing, so the runs already there don't count.
 The command poll's reply carries `visible`, the widgets of the page on screen
 (`Pad.visible_widgets()`; none on the standby or lock screen). The agent reads those
 often and the rest slowly:
-Hue 1 s / 30 s (and 0.7 s after a command: the bridge reports a change a moment late; `HostHue` keeps a change made on the pad for 3 s against older readings, so a card doesn't flip back), Plex 3 s / 30 s, TrueNAS 10 s / 60 s, GitHub 15 s while a workflow runs / 1 min, and
+Hue 1 s / 30 s (and 0.7 s after a command: the bridge reports a change a moment late; `HostHue` keeps a change made on the pad for 3 s against older readings, so a card doesn't flip back), Plex 3 s / 30 s, TrueNAS 10 s / 60 s, qBittorrent 3 s / 30 s, GitHub 15 s while a workflow runs / 1 min, and
 the GPU part of the stats 2 s / 30 s (the rest of the stats, the song, audio, the host
 heartbeat keep their pace). A widget that comes on screen is read at once (the calendars
 at most twice a minute). The calendars are read every minute while the Calendar page is on
 screen or the poll's `calendar_soon` is true (`Agenda.soon()`: a timed event starts within
 15 minutes, so a late change still reaches the reminder), else every 5 minutes. `PLEX_TTL`
-is 75 s so slow Plex updates don't expire.
+is 75 s so slow Plex updates don't expire. While the NAS page shows its Torrents tab,
+`visible` has `torrents` in place of `truenas`.
 
 When the forward comes back (the agent's start, a replug, the Car Thing restarted), the
 agent forgets what it last sent and sends everything at once: the song and cover, the
-heartbeat, the calendars, audio, Hue, Plex, TrueNAS and GitHub.
+heartbeat, the calendars, audio, Hue, Plex, TrueNAS, qBittorrent and GitHub.
 
 ### Philips Hue
 
@@ -463,6 +464,26 @@ INFO ones. A call waits at most 5 s, because the Windows agent's main loop waits
 `HostTrueNAS` keeps the last update and clears it after 150 s without one. The widget
 `"truenas"` shows pools as tanks (80% yellow, 90% red), disk temperatures (45/55 °C,
 NVMe 60/70 °C), alerts, apps and running jobs.
+
+### qBittorrent
+
+The agent reads the qBittorrent client in `qbittorrent.txt` (the Web UI's address, then
+optionally a user name and a password) through its Web API: `/api/v2/app/version` once,
+then `/api/v2/transfer/info` and `/api/v2/torrents/info`. When the Web UI answers 401 or
+403, the agent signs in with `/api/v2/auth/login` and keeps the `SID` cookie; with no user
+name in the file, it reports that the Web UI asks for one. A Web UI set to skip the
+sign-in for the local network needs none. The agent sorts the torrents by state:
+downloading (with stalled, queued, checking and stopped downloads), seeding (with stalled,
+queued and checking uploads), complete and stopped, and errors (`error`, `missingFiles`).
+It posts `POST /api/torrents` with `{state, version, transfer, counts, downloading,
+seeding}`: the speeds, limits and session totals; the number in each group; and up to 40
+torrents per list, the fastest first (each with its name, state, progress, size, bytes
+left, speeds, ETA, ratio, seeds, peers and category). The full list stays on the
+computer. `HostTorrents` keeps the last update and clears it after 75 s without one.
+
+The NAS page shows two tabs, TrueNAS and Torrents, when the agent reads a qBittorrent
+client (state other than `none` and `unknown`). The tab picked is the setting `nas_tab`
+(`truenas` or `torrents`; `truenas` when none is saved).
 
 ### Weather
 
@@ -628,8 +649,8 @@ page, or `adb shell`).
 | Method | Path | Body | Purpose |
 |---|---|---|---|
 | GET | `/api/ping` | | Health check (used by `shim.html`) |
-| GET | `/api/state` | | Config, state, presets, now playing, stats, agenda, audio, github, hue, mixer, plex, truenas, weather |
-| GET | `/api/events` | | SSE stream: `state`, `config`, `fired`, `turn`, `hw`, `toast`, `nowplaying`, `stats`, `agenda`, `audio`, `github`, `github_details`, `hue`, `hue_dial`, `mixer`, `mixer_dial`, `plex`, `truenas`, `weather`, `view` |
+| GET | `/api/state` | | Config, state, presets, now playing, stats, agenda, audio, github, hue, mixer, plex, truenas, torrents, weather |
+| GET | `/api/events` | | SSE stream: `state`, `config`, `fired`, `turn`, `hw`, `toast`, `nowplaying`, `stats`, `agenda`, `audio`, `github`, `github_details`, `hue`, `hue_dial`, `mixer`, `mixer_dial`, `plex`, `truenas`, `torrents`, `weather`, `view` |
 | GET | `/api/info` | | Uptime, temperature, memory, load, brightness |
 | POST | `/api/tap` | `{"page", "index"}` | Run a tile |
 | POST | `/api/preset` | `{"index"}` | Run a preset |
@@ -660,6 +681,7 @@ page, or `adb shell`).
 | POST | `/api/plex` | `{"state", "server"?, "sessions"?, "load"?, "net"?, "libraries"?, "activities"?, "posters"?, "error"?}` | From the host agent every 3 s. Replies `{"need_art": [keys]}` |
 | GET | `/api/plex/art?k=…` | | A stream's poster |
 | POST | `/api/truenas` | `{"state", "system"?, "pools"?, "disks"?, "alerts"?, "apps"?, "jobs"?, "error"?}` | From the host agent every 10 s on screen, 60 s otherwise |
+| POST | `/api/torrents` | `{"state", "version"?, "transfer"?, "counts"?, "downloading"?, "seeding"?, "error"?}` | From the host agent every 3 s on the Torrents tab, 30 s otherwise |
 | POST | `/api/weather` | `{"state", "place"?, "temp"?, "code"?, "day"?, "unit"?, "error"?}` | From the host agent every 15 min |
 | GET | `/api/commands` | | For the host agent: queued commands (`{"hue": [...], "mixer": [...], "github_refresh": bool, "github_details": ask or null}`, emptied on read), the panels on screen (`"visible"`) and `"calendar_soon"` |
 | POST | `/api/github/refresh` | | Ask the agent to read GitHub now (pull down on the Code page) |
