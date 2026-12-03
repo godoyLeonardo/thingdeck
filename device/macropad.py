@@ -1061,6 +1061,39 @@ class HostTrueNAS:
             self.ui.publish('truenas', self.published)
 
 
+TORRENTS_TTL = 75       # seconds without an update before the torrents count as gone (off screen: every 30 s)
+TORRENTS_FIELDS = ('version', 'transfer', 'counts', 'downloading', 'seeding')
+
+
+class HostTorrents:
+    """A qBittorrent client, through the host agent: its speeds, its counts, and the torrents
+    that download and seed, every 3 s while the NAS page shows its Torrents tab."""
+
+    def __init__(self, ui):
+        self.ui = ui
+        self.published = {'state': 'unknown'}
+        self.updated = None
+
+    def update(self, body):
+        data = {k: body[k] for k in TORRENTS_FIELDS if k in body}
+        data['state'] = str(body.get('state') or 'error')
+        data['error'] = str(body['error']) if body.get('error') else None
+        for k in ('downloading', 'seeding'):
+            data[k] = [t for t in data.get(k) or [] if isinstance(t, dict)]
+        self.published, self.updated = data, time.monotonic()
+        self.ui.publish('torrents', data)
+
+    def shown(self):
+        """Whether the NAS page has its Torrents tab: the agent reads qBittorrent."""
+        return self.published.get('state') not in ('none', 'unknown')
+
+    def expire(self):
+        if self.updated is not None and time.monotonic() - self.updated > TORRENTS_TTL:
+            self.updated = None
+            self.published = {'state': 'unknown'}
+            self.ui.publish('torrents', self.published)
+
+
 WEATHER_TTL = 2 * 3600  # seconds a reading stays on screen without a new one (sent every 15 min)
 WEATHER_FIELDS = ('place', 'temp', 'code', 'day', 'unit', 'feels', 'humidity', 'wind', 'wind_unit', 'sunrise', 'sunset', 'hours', 'days')
 
@@ -1311,6 +1344,7 @@ class Pad:
         self.mixer = HostMixer(self.ui)
         self.plex = HostPlex(self.ui)
         self.truenas = HostTrueNAS(self.ui, self.host)
+        self.torrents = HostTorrents(self.ui)
         self.weather = HostWeather(self.ui)
         self.hid = Hid(lambda status: self.on_usb_status(status))
         self.config = {}
@@ -1325,7 +1359,7 @@ class Pad:
         # None means "use config.json".
         self.settings = {'os_mode': 'auto', 'layout': None, 'dial_invert': None,
                          'brightness_auto': True, 'brightness': 180, 'brightness_stops': 0, 'calendar': None,
-                         'calendar_weeks': {}, 'night_stops': 0, 'night_from': 22 * 60, 'night_to': 7 * 60,
+                         'calendar_weeks': {}, 'nas_tab': 'truenas', 'night_stops': 0, 'night_from': 22 * 60, 'night_to': 7 * 60,
                          'theme': 'dark', 'accent': 'theme',
                          'clock_24h': True, 'icon_style': None,
                          'icon_color': None, 'page_order': [], 'page_hidden': [], 'page_shown': []}
@@ -1394,6 +1428,7 @@ class Pad:
             'night_from': lambda v: type(v) is int and 0 <= v < 1440,
             'night_to': lambda v: type(v) is int and 0 <= v < 1440,
             'calendar': lambda v: v is None or (isinstance(v, str) and len(v) <= 200),     # the Calendar page's tab; None: all
+            'nas_tab': lambda v: v in ('truenas', 'torrents'),         # the NAS page's tab
             # Weeks the Calendar page shows, per tab: a calendar's name, or '' for All.
             'calendar_weeks': lambda v: isinstance(v, dict) and len(v) <= 64 and all(
                 isinstance(k, str) and len(k) <= 200 and type(n) is int and 1 <= n <= AGENDA_WEEKS for k, n in v.items()),
@@ -1800,7 +1835,10 @@ class Pad:
         if self.standby() or self.host.locked:
             return []
         pages = self.pages()
-        return list(pages[self.page].get('widgets') or []) if self.page < len(pages) else []
+        widgets = list(pages[self.page].get('widgets') or []) if self.page < len(pages) else []
+        if 'truenas' in widgets and self.settings.get('nas_tab') == 'torrents' and self.torrents.shown():
+            widgets[widgets.index('truenas')] = 'torrents'       # the NAS page shows its Torrents tab
+        return widgets
 
     def standby(self):
         return self.mode == 'ok' and self.hid.status != 'connected'
@@ -1997,7 +2035,7 @@ class Handler(BaseHTTPRequestHandler):
                              'nowplaying': pad.np.meta, 'stats': pad.stats.snapshot(), 'agenda': pad.agenda.published,
                              'audio': pad.audio.state, 'github': pad.github.published,
                              'hue': pad.hue.snapshot(), 'mixer': pad.mixer.snapshot(), 'plex': pad.plex.published, 'truenas': pad.truenas.published,
-                             'weather': pad.weather.published})
+                             'torrents': pad.torrents.published, 'weather': pad.weather.published})
         elif path == '/api/nowplaying':
             self._send(200, {'nowplaying': pad.np.meta})
         elif path == '/api/nowplaying/art':
@@ -2128,6 +2166,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {'ok': True, 'need_art': pad.plex.update(body)})
         elif path == '/api/truenas':
             pad.truenas.update(body)
+        elif path == '/api/torrents':
+            pad.torrents.update(body)
         elif path == '/api/weather':
             pad.weather.update(body)
         elif path == '/api/github':
@@ -2362,6 +2402,7 @@ def main():
             pad.audio.expire()
             pad.plex.expire()
             pad.truenas.expire()
+            pad.torrents.expire()
             pad.weather.expire()
             pad.mixer.expire()
             pad.refresh_hidden()

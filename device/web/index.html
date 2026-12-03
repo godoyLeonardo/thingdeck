@@ -526,6 +526,27 @@
   .nas .m-value { font-size: calc(24px * var(--ts)); }
   .nas .nas-alert { -webkit-line-clamp: 2; line-height: 1.25; margin-bottom: 4px; }
   .nas .mcard .nas-job { margin-bottom: 0; }
+  /* The NAS page's Torrents tab: Downloading and Seeding, then the speeds and the counts */
+  .cal-wrap > .plex { min-height: 0; }
+  .tor-list { flex: 1; min-width: 0; min-height: 0; }
+  .tor-list h3 { display: flex; }
+  .tor-list h3 span { margin-left: auto; padding-right: 8px; color: var(--text); }
+  .tor-row { padding: 6px 0; }
+  .tor-row + .tor-row { border-top: 1px solid var(--line); }
+  .tor-row .ev-title { font-size: calc(15px * var(--ts)); white-space: normal; line-height: 1.25; display: -webkit-box;
+    -webkit-box-orient: vertical; -webkit-line-clamp: 2; }       /* names wrap at their dots, two lines at most */
+  .tor-row .ev-sub { font-size: calc(13px * var(--ts)); }
+  .tor-row .ev-sub.tor-go { color: var(--acc); font-weight: 600; }
+  .tor-row .np-bar { height: 4px; margin-top: 6px; }
+  .monitor.tor-side { flex: none; width: 190px; grid-template-columns: 1fr; grid-template-rows: repeat(3, minmax(0, 1fr)); }
+  .tor-list.empty { flex: .6; }
+  .tor-side .m-detail { flex: none; }
+  .tor-side .m-spark { min-height: 8px; margin-top: 4px; }
+  /* the tabs above the NAS page: lower than the calendar ones, so the cards under them keep their lines */
+  #nasbar { margin-bottom: 6px; }
+  #nasbar .cal-tab { height: 30px; line-height: 30px; }
+  .cal-wrap .nas .m-value { font-size: calc(21px * var(--ts)); }
+  .cal-wrap .nas .mcard .m-detail { margin-bottom: 4px; }
   .nas-jobs .np-bar { height: 4px; margin: 5px 0 10px; flex: none; }
   .px-jobs .ag-day { margin-top: 12px; }
   .px-jobs .ag-empty { margin-top: 2px; }
@@ -1043,6 +1064,7 @@ function load() {
     mixer = j.mixer || mixer;
     plex = j.plex || plex;
     truenas = j.truenas || truenas;
+    torrents = j.torrents || torrents;
     weather = j.weather || weather;
     updateWeather();
     render();
@@ -1752,7 +1774,8 @@ function renderWidgets(page, g) {
       if (w === 'github') return '<div class="gh-wrap"><div class="gh-pull" id="ghpull"></div><div class="gh" id="github"></div></div>';
       if (w === 'lights') return '<div class="lights" id="lights"></div>';
       if (w === 'plex') return '<div class="plex" id="plex"></div>';
-      if (w === 'truenas') return '<div class="plex nas" id="nas"></div>';
+      if (w === 'truenas') return '<div class="cal-wrap"><div class="cal-bar" id="nasbar"><div class="cal-tabs" id="nastabs"></div></div>' +
+        '<div class="plex nas" id="nas"></div></div>';
       return '';
     }).join('') + '</div>' + (page.kill ? KILL_HTML : '') + '</div>';
   }
@@ -2962,6 +2985,8 @@ function nasTaskName(t) {
 function updateNas() {
   var box = $('nas');
   if (!box) return;
+  updateNasBar();
+  if (nasTab() === 'torrents') return updateTorrents(box);
   var n = truenas;
   if (n.state !== 'ok') {
     box.className = 'plex nas msg';
@@ -3010,6 +3035,94 @@ function updateNas() {
       : '<div class="m-detail">None now</div>') + '</div>';
   redraw($('nasside'), '<div class="mcard px-libs"><div class="m-label">Disks</div><div class="ag-list">' +
     (temps || '<div class="ag-empty">No temperatures</div>') + '</div>' + sysInfo + '</div>' + alertCard + appCard + jobCard);
+}
+
+// ---- the NAS page's Torrents tab: a qBittorrent client, through the agent (qbittorrent.txt).
+// Tabs for TrueNAS and Torrents above the NAS page, while the agent reads a client; the tab
+// picked is the setting "nas_tab" (TrueNAS when none is saved).
+var torrents = { state: 'unknown' }, torSpeeds = { down: [], up: [] };     // the speeds since the page loaded, for the graphs
+var TORRENT_STATES = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL: 'Getting metadata', forcedMetaDL: 'Getting metadata',
+  stalledDL: 'Stalled', queuedDL: 'Queued', checkingDL: 'Checking', allocating: 'Allocating space', pausedDL: 'Stopped',
+  stoppedDL: 'Stopped', uploading: 'Seeding', forcedUP: 'Seeding', stalledUP: 'Idle', queuedUP: 'Queued', checkingUP: 'Checking' };
+function torrentsShown() { return torrents.state !== 'none' && torrents.state !== 'unknown'; }
+function nasTab() { return torrentsShown() && st.settings && st.settings.nas_tab === 'torrents' ? 'torrents' : 'truenas'; }
+function pickNasTab(tab) {
+  if (st.settings) st.settings.nas_tab = tab;      // show it now; the saved state follows
+  updateNas();
+  post('/api/settings', { nas_tab: tab });
+}
+function updateNasBar() {
+  var bar = $('nasbar');
+  if (!bar) return;
+  bar.style.display = torrentsShown() ? '' : 'none';
+  if (!torrentsShown()) return;
+  var tab = nasTab(), down = (torrents.counts || {}).downloading;
+  redraw($('nastabs'), '<div class="cal-tab' + (tab === 'truenas' ? ' on' : '') + '" data-nas-tab="truenas">TrueNAS</div>' +
+    '<div class="cal-tab' + (tab === 'torrents' ? ' on' : '') + '" data-nas-tab="torrents">Torrents' + (down ? ' · ' + down + ' ↓' : '') + '</div>');
+}
+function torName(name) { return esc(name || '').replace(/([._\-\]\)])/g, '$1\u200b'); }   // a break after . _ - ] )
+function torSpeed(b) { return fmtRate(b).replace(/<\/?small>/g, ' ').trim(); }
+function fmtEta(s) {
+  var m = Math.ceil(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return d ? d + ' d ' + h % 24 + ' h' : h ? h + ' h ' + m % 60 + ' min' : m + ' min';
+}
+// A torrent: its name, then for a download its progress, size, time left, speed and peers, with
+// a bar; for a seed its upload speed (or Idle), ratio and size.
+function torrentRow(t, seeding) {
+  var state = TORRENT_STATES[t.state] || t.state || '', pct = Math.max(0, Math.min(100, (t.progress || 0) * 100));
+  if (seeding) {
+    return '<div class="tor-row"><div class="ev-title">' + torName(t.name) + '</div><div class="ev-sub">' +
+      esc(joined([t.up ? '↑ ' + torSpeed(t.up) : state, 'ratio ' + Number(t.ratio || 0).toFixed(2), t.size ? fmtBytes(t.size) : '',
+        t.peers ? plural(t.peers, 'peer') : ''])) + '</div></div>';
+  }
+  var going = t.down > 0;
+  return '<div class="tor-row"><div class="ev-title">' + torName(t.name) + '</div>' +
+    '<div class="ev-sub">' + esc(joined([(Math.floor(pct * 10) / 10) + '%' + (t.size ? ' of ' + fmtBytes(t.size) : ''),
+      going && t.eta != null ? fmtEta(t.eta) + ' left' : ''])) + '</div>' +
+    '<div class="ev-sub' + (going ? ' tor-go' : '') + '">' + esc(joined([going ? '↓ ' + torSpeed(t.down) : state,
+      t.seeds != null ? plural(t.seeds, 'seed') : '', t.peers != null ? plural(t.peers, 'peer') : ''])) + '</div>' +
+    '<div class="np-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div></div>';
+}
+function updateTorrents(box) {
+  var t = torrents;
+  if (t.state !== 'ok') {
+    box.className = 'plex nas msg';
+    redraw(box, stateCard('qBittorrent', 'qBittorrent isn’t answering', t.error || 'Unknown error'));
+    return;
+  }
+  if (!$('tordl')) {
+    box.className = 'plex nas tor';
+    box.innerHTML = '<div class="card tor-list"><h3 id="tordlh"></h3><div class="ag-list" id="tordl"></div></div>' +
+      '<div class="card tor-list"><h3 id="toruph"></h3><div class="ag-list" id="torup"></div></div>' +
+      '<div class="monitor tor-side" id="torside"></div>';
+    box._html = null;
+  }
+  var c = t.counts || {}, tr = t.transfer || {}, down = t.downloading || [], seed = t.seeding || [];
+  var more = function (shown, all) { return all > shown ? '<div class="ag-empty">' + esc('and ' + (all - shown) + ' more') + '</div>' : ''; };
+  $('tordl').parentNode.className = 'card tor-list' + (down.length ? '' : ' empty');
+  redraw($('tordlh'), 'Downloading<span>' + (c.downloading || 0) + '</span>');
+  redraw($('tordl'), down.length ? down.map(function (x) { return torrentRow(x, false); }).join('') + more(down.length, c.downloading)
+    : '<div class="ag-empty">Nothing downloading</div>');
+  redraw($('toruph'), 'Seeding<span>' + (c.seeding || 0) + '</span>');
+  redraw($('torup'), seed.length ? seed.map(function (x) { return torrentRow(x, true); }).join('') + more(seed.length, c.seeding)
+    : '<div class="ag-empty">Nothing seeding</div>');
+  var max = Math.max.apply(null, [64e3].concat(torSpeeds.down, torSpeeds.up)), n = torSpeeds.down.length;
+  var session = function (bytes, limit) { return limit ? 'limit ' + torSpeed(limit) : bytes != null ? 'session ' + fmtBytes(bytes) : ''; };
+  var status = tr.status && tr.status !== 'connected' ? tr.status.charAt(0).toUpperCase() + tr.status.slice(1) : '';
+  var counts = '<div class="mcard"><div class="m-label">Torrents</div><div class="m-value">' + (c.total || 0) + '</div>' +
+    (status ? '<div class="m-detail warn">' + esc(status) + '</div>'
+      : c.errors ? '<div class="m-detail warn">' + esc(c.errors + (c.errors === 1 ? ' has an error' : ' have errors')) + '</div>'
+      : '<div class="m-detail">' + esc(c.done ? c.done + ' stopped' : 'All fine') + '</div>') + '</div>';
+  redraw($('torside'), mcard('Download', fmtRate(tr.down), esc(session(tr.downloaded, tr.down_limit)), spark(torSpeeds.down, max, 'v', true, Math.max(n, 2))) +
+    mcard('Upload', fmtRate(tr.up), esc(session(tr.uploaded, tr.up_limit)), spark(torSpeeds.up, max, 'v', true, Math.max(n, 2))) + counts);
+}
+function setTorrents(d) {
+  torrents = d;
+  if (d.state === 'ok' && d.transfer) {          // the last 40 readings: 2 minutes on the Torrents tab
+    torSpeeds.down = torSpeeds.down.concat(d.transfer.down || 0).slice(-40);
+    torSpeeds.up = torSpeeds.up.concat(d.transfer.up || 0).slice(-40);
+  }
+  updateNas();
 }
 
 // ---- feedback
@@ -3204,7 +3317,7 @@ document.addEventListener('pointerdown', function (e) {
   startX = e.clientX; startY = e.clientY;
   startInBar = !!e.target.closest('#bar, .cal-tabs');
   startOnSlider = !!e.target.closest('[data-hue-bar], [data-hue-lbar], [data-mix-bar]');   // dragging a light's brightness, not swiping
-  downEl = e.target.closest('.tile[data-i], .preset[data-i], #dial, .tab, #status, [data-set], [data-sys], [data-sec], [data-media], [data-join], [data-guard], [data-kill], [data-ev], [data-sheet-close], [data-sheet-card], [data-audio], [data-audio-dev], [data-gh], #tabmore, [data-hue-room], [data-hue-card], [data-hue-toggle], [data-hue-ltoggle], [data-hue-scene], [data-hue-alloff], [data-hue-pair], [data-hue-bar], [data-hue-lbar], [data-tab-move], [data-tabs-reset], [data-tab-hide], [data-goto-media], [data-rm-join], [data-rm-dismiss], [data-cal], [data-weeks], [data-gh-open], [data-plex], [data-go], [data-mixer], [data-mix-sel], [data-mix-mute], [data-mix-bar], [data-audio-pick], [data-weather]');
+  downEl = e.target.closest('.tile[data-i], .preset[data-i], #dial, .tab, #status, [data-set], [data-sys], [data-sec], [data-media], [data-join], [data-guard], [data-kill], [data-ev], [data-sheet-close], [data-sheet-card], [data-audio], [data-audio-dev], [data-gh], #tabmore, [data-hue-room], [data-hue-card], [data-hue-toggle], [data-hue-ltoggle], [data-hue-scene], [data-hue-alloff], [data-hue-pair], [data-hue-bar], [data-hue-lbar], [data-tab-move], [data-tabs-reset], [data-tab-hide], [data-goto-media], [data-rm-join], [data-rm-dismiss], [data-cal], [data-weeks], [data-gh-open], [data-plex], [data-go], [data-mixer], [data-mix-sel], [data-mix-mute], [data-mix-bar], [data-audio-pick], [data-weather], [data-nas-tab]');
   if (downEl) downEl.classList.add('down');
 });
 document.addEventListener('pointercancel', function () { if (downEl) downEl.classList.remove('down'); downEl = null; });
@@ -3238,6 +3351,7 @@ document.addEventListener('pointerup', function (e) {
   else if (el.hasAttribute('data-tabs-reset')) post('/api/settings', { page_order: [], page_hidden: [], page_shown: [] });
   else if (el.hasAttribute('data-tab-hide')) toggleTab(el.getAttribute('data-tab-hide'));
   else if (el.hasAttribute('data-goto-media')) gotoMedia();
+  else if (el.hasAttribute('data-nas-tab')) pickNasTab(el.getAttribute('data-nas-tab'));
   else if (el.hasAttribute('data-cal')) pickCalendar(parseInt(el.getAttribute('data-cal'), 10));
   else if (el.hasAttribute('data-weeks')) stepWeeks(parseInt(el.getAttribute('data-weeks'), 10));
   else if (el.hasAttribute('data-rm-join')) {
@@ -3368,6 +3482,8 @@ function connect() {
       truenas = d;
       updateNas();
       updateTabDots();
+    } else if (m.type === 'torrents') {
+      setTorrents(d);
     } else if (m.type === 'audio') {
       setAudio(d);
     } else if (m.type === 'agenda') {
