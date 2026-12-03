@@ -73,8 +73,8 @@ The Car Thing's screen is 800×480. These use made-up demo data; to retake them,
 | **Settings → Tabs:** the order, and which tabs show | **Reminder:** 5 minutes before an event, on any page |
 | ![Standby screen: the clock and "Computer is asleep", with a Reconnect button](docs/screenshots/standby.png) | ![App volume: All and each app with its icon, a volume bar and a mute button; the dial on Spotify](docs/screenshots/mixer.png) |
 | **Standby:** while the computer sleeps | **App volume (Windows, Linux):** each app, and the dial on one |
-| ![Weather card: now, feels like, humidity, wind, sunrise and sunset, the next 12 hours and the next 6 days](docs/screenshots/weather.png) | |
-| **Weather:** tap the weather on the Media page | |
+| ![Weather card: now, feels like, humidity, wind, sunrise and sunset, the next 12 hours and the next 6 days](docs/screenshots/weather.png) | ![NAS page, Torrents tab: what downloads with progress, speed and peers, what seeds with its ratio, and the download and upload speeds](docs/screenshots/torrents.png) |
+| **Weather:** tap the weather on the Media page | **Torrents:** qBittorrent downloads and seeds, on the NAS page |
 
 ## Requirements
 

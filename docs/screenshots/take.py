@@ -299,6 +299,27 @@ TRUENAS = {
 }
 
 
+def torrents(i=0):
+    """qBittorrent as the agent sends it, with open films and Linux images; the speeds move with i."""
+    wave = lambda base, k: int(base * (0.75 + 0.25 * math.sin((i + k) / 3)))
+    row = lambda name, state, progress, size, down, up, eta, ratio, seeds, peers: {
+        'name': name, 'state': state, 'progress': progress, 'size': int(size), 'left': int(size * (1 - progress)), 'down': down,
+        'up': up, 'eta': eta, 'ratio': ratio, 'seeds': seeds, 'peers': peers, 'category': None}
+    down = [row('debian-13.2.0-amd64-DVD-1.iso', 'downloading', 0.62, 4.0 * GB, wave(14e6, 0), 0, 160, 0, 87, 6),
+            row('Sintel.2010.2160p.WEB-DL.H.265', 'downloading', 0.31, 6.6 * GB, wave(5e6, 2), 20000, 940, 0.01, 23, 4),
+            row('Tears.of.Steel.2012.1080p.BluRay.x264', 'stalledDL', 0.88, 2.4 * GB, 0, 0, None, 0.02, 0, 3),
+            row('archlinux-2025.12.01-x86_64.iso', 'queuedDL', 0, 1.4 * GB, 0, 0, None, 0, 0, 0)]
+    seed = [row('Big.Buck.Bunny.2008.2160p.60fps', 'uploading', 1, 11 * GB, 0, wave(1.6e6, 1), None, 2.41, 0, 5),
+            row('fedora-workstation-43-x86_64.iso', 'uploading', 1, 2.3 * GB, 0, wave(420000, 4), None, 6.8, 0, 2),
+            row('ubuntu-24.04.3-desktop-amd64.iso', 'stalledUP', 1, 6.1 * GB, 0, 0, None, 3.12, 0, 0),
+            row('Cosmos.Laundromat.2015.1080p', 'stalledUP', 1, 1.9 * GB, 0, 0, None, 1.05, 0, 0)]
+    return {'state': 'ok', 'version': 'v5.1.2',
+            'transfer': {'down': sum(t['down'] for t in down), 'up': sum(t['up'] for t in down + seed), 'down_limit': 0,
+                         'up_limit': 0, 'downloaded': int(38.2 * GB), 'uploaded': int(112 * GB), 'status': 'connected'},
+            'counts': {'total': 11, 'downloading': len(down), 'seeding': len(seed), 'done': 2, 'errors': 1},
+            'downloading': down, 'seeding': seed}
+
+
 def github():
     now = datetime.datetime.now().astimezone()
     ago = lambda minutes: iso(now - datetime.timedelta(minutes=minutes))
@@ -337,6 +358,7 @@ class Feeder:
         post('stats', stats_sample(self.i))
         post('audio', AUDIO)
         post('mixer', MIXER)
+        post('torrents', torrents(self.i))
         if post('nowplaying', SONG).get('need_art'):
             post('nowplaying', dict(SONG, art=base64.b64encode(COVER).decode('ascii'), art_type='image/jpeg'))
         if self.i % 5 == 1:
@@ -375,10 +397,18 @@ def settings(section):
 def scene(feeder, name):
     """Put the screen in the state for one screenshot; returns how to undo it."""
     close = lambda: js('if (sheetOpen) closeSheet(); if (showSettings) openSettings(false);')
+    if name == 'nas':
+        post('settings', {'nas_tab': 'truenas'})
     if name in ('media', 'calendar', 'status', 'code', 'lights', 'plex', 'nas'):
         page({'media': 'Media', 'calendar': 'Calendar', 'status': 'Status', 'code': 'Code', 'lights': 'Lights',
               'plex': 'Plex', 'nas': 'NAS'}[name])
         return None
+    if name == 'torrents':
+        for k in range(40):                     # fill the speed graphs (one point per update)
+            post('torrents', torrents(feeder.i - 40 + k))
+        post('settings', {'nas_tab': 'torrents'})
+        page('NAS')
+        return lambda: post('settings', {'nas_tab': 'truenas'})
     if name == 'event':
         page('Calendar')
         time.sleep(1)
@@ -435,7 +465,7 @@ def scene(feeder, name):
 
 
 SHOTS = ['media', 'calendar', 'status', 'code', 'event', 'audio', 'mixer', 'weather', 'volume', 'lock', 'lights', 'room', 'plex', 'nas',
-         'settings', 'tabs', 'general', 'standby', 'reminder']
+         'torrents', 'settings', 'tabs', 'general', 'standby', 'reminder']
 
 
 def main():
