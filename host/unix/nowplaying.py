@@ -3,7 +3,7 @@
 
 Sends the Car Thing the computer's time (for its clock) and lock state, system stats
 (CPU, memory, GPU, network), the focused app, the volume and audio devices (and on Linux
-each app's volume), the calendars listed in calendars.txt, the Plex server in plex.txt, the TrueNAS server in truenas.txt, the weather for weather.txt,
+each app's volume), the calendars listed in calendars.txt, the Plex server in plex.txt, the TrueNAS server in truenas.txt, the qBittorrent client in qbittorrent.txt, the weather for weather.txt,
 and what it is playing, over USB through
 `adb forward`. It also opens meeting links, kills the focused app and switches audio
 devices and app volumes when the Car Thing asks. What is playing comes from:
@@ -1620,6 +1620,133 @@ class TrueNasLink:
         self.sent, self.sent_at = key, time.monotonic()
 
 
+# ------------------------------------------------------------------ qBittorrent
+
+# A qBittorrent client with its Web UI on: what downloads and what seeds, through its Web API
+# (/api/v2). qbittorrent.txt next to calendars.txt holds the Web UI's address on the first line
+# (192.168.1.20:8080, or http://192.168.1.20:8080), and a user name and password on the next
+# two, for a Web UI that asks for a sign-in (one set to skip it for the local network doesn't).
+QBITTORRENT_FILE = os.path.join(os.path.dirname(CALENDAR_FILE), 'qbittorrent.txt')
+TORRENTS_DOWN = {'downloading', 'forcedDL', 'metaDL', 'forcedMetaDL', 'stalledDL', 'queuedDL', 'checkingDL',
+                 'allocating', 'pausedDL', 'stoppedDL'}
+TORRENTS_SEED = {'uploading', 'forcedUP', 'stalledUP', 'queuedUP', 'checkingUP'}
+TORRENTS_DONE = {'pausedUP', 'stoppedUP'}           # complete and stopped: counted, not listed
+TORRENTS_ERROR = {'error', 'missingFiles'}
+TORRENT_ROWS = 40                                   # rows per list the Car Thing gets
+
+
+def torrent_row(t):
+    eta = as_int(t.get('eta'))
+    return {'name': str(t.get('name') or '')[:200], 'state': t.get('state'), 'progress': round(float(t.get('progress') or 0), 4),
+            'size': as_int(t.get('size')), 'left': as_int(t.get('amount_left')), 'down': as_int(t.get('dlspeed')) or 0,
+            'up': as_int(t.get('upspeed')) or 0, 'eta': eta if eta is not None and 0 <= eta < 8640000 else None,
+            'ratio': round(float(t.get('ratio') or 0), 2), 'seeds': as_int(t.get('num_seeds')), 'peers': as_int(t.get('num_leechs')),
+            'category': t.get('category') or None}
+
+
+class TorrentLink:
+    """Reads qBittorrent every 3 s while the NAS page shows its Torrents tab, else every 30 s
+    (30 s after an error), and sends the Car Thing the speeds, the counts and the torrents
+    that download and seed."""
+
+    def __init__(self):
+        self.server = self.user = self.password = self.cookie = None
+        self.version = None
+        self.next = 0.0
+        self.sent, self.sent_at, self.error = None, 0.0, None
+
+    def load(self):
+        try:
+            with open(QBITTORRENT_FILE) as f:
+                lines = [l.strip() for l in f if l.strip() and not l.strip().startswith('#')]
+        except OSError:
+            lines = []
+        server = lines[0].rstrip('/') if lines else None
+        if server and '://' not in server:
+            server = 'http://' + server
+        if server and urllib.parse.urlsplit(server).port is None and urllib.parse.urlsplit(server).scheme == 'http':
+            server += ':8080'
+        if server != self.server:
+            self.cookie, self.version = None, None
+        self.server = server
+        self.user, self.password = (lines[1], lines[2] if len(lines) > 2 else '') if len(lines) > 1 else (None, None)
+
+    def request(self, path, data=None):
+        headers = {'Referer': self.server}           # qBittorrent checks it against its own address
+        if self.cookie:
+            headers['Cookie'] = self.cookie
+        body = urllib.parse.urlencode(data).encode('utf-8') if data is not None else None
+        return urllib.request.urlopen(urllib.request.Request(self.server + '/api/v2' + path, body, headers), timeout=4)
+
+    def login(self):
+        if not self.user:
+            raise ValueError('qBittorrent asks for a sign-in: put the user name and password on lines 2 and 3 of qbittorrent.txt')
+        self.cookie = None
+        with self.request('/auth/login', {'username': self.user, 'password': self.password}) as r:
+            answer = r.read().decode('utf-8', 'replace').strip()
+            sid = re.search(r'\b(SID|QBT_SID_\d+)=([^;]+)', r.headers.get('Set-Cookie') or '')
+        if answer != 'Ok.' or not sid:
+            raise ValueError('qBittorrent refused the sign-in: check lines 2 and 3 of qbittorrent.txt')
+        self.cookie = '%s=%s' % sid.groups()
+
+    def get(self, path):
+        for attempt in (1, 2):
+            try:
+                with self.request(path) as r:
+                    data = r.read().decode('utf-8')
+                return json.loads(data) if data[:1] in '[{' else data
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403) or attempt == 2:
+                    raise
+                self.login()                             # no session yet, or it expired
+
+    def read(self):
+        self.load()
+        if not self.server:
+            return {'state': 'none'}
+        if self.version is None:
+            self.version = str(self.get('/app/version'))
+        info = self.get('/transfer/info')
+        torrents = self.get('/torrents/info')
+        down = [t for t in torrents if t.get('state') in TORRENTS_DOWN]
+        seed = [t for t in torrents if t.get('state') in TORRENTS_SEED]
+        # The busy ones first: downloading by speed, then by progress; seeding by upload speed.
+        down.sort(key=lambda t: (-(t.get('dlspeed') or 0), -(t.get('progress') or 0), t.get('name') or ''))
+        seed.sort(key=lambda t: (-(t.get('upspeed') or 0), t.get('name') or ''))
+        return {'state': 'ok', 'version': self.version,
+                'transfer': {'down': as_int(info.get('dl_info_speed')) or 0, 'up': as_int(info.get('up_info_speed')) or 0,
+                             'down_limit': as_int(info.get('dl_rate_limit')) or 0, 'up_limit': as_int(info.get('up_rate_limit')) or 0,
+                             'downloaded': as_int(info.get('dl_info_data')), 'uploaded': as_int(info.get('up_info_data')),
+                             'status': info.get('connection_status')},
+                'counts': {'total': len(torrents), 'downloading': len(down), 'seeding': len(seed),
+                           'done': sum(1 for t in torrents if t.get('state') in TORRENTS_DONE),
+                           'errors': sum(1 for t in torrents if t.get('state') in TORRENTS_ERROR)},
+                'downloading': [torrent_row(t) for t in down[:TORRENT_ROWS]],
+                'seeding': [torrent_row(t) for t in seed[:TORRENT_ROWS]]}
+
+    def update(self):
+        if time.monotonic() < self.next:
+            return
+        self.next = time.monotonic() + (3 if 'torrents' in visible else 30)
+        try:
+            state = self.read()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            self.next = time.monotonic() + 30           # client unreachable: retry in 30 s, don't stall the loop
+            message = str(e)
+            if 'qbittorrent.txt' not in message:
+                message = '%s: %s' % (self.server, getattr(e, 'reason', None) or e)
+            state = {'state': 'error', 'error': message}
+        if state.get('error') != self.error:
+            self.error = state.get('error')
+            if self.error:
+                log('qbittorrent:', self.error)
+        key = json.dumps(state, sort_keys=True)
+        if key == self.sent and time.monotonic() - self.sent_at < 10:
+            return
+        send('torrents', state)
+        self.sent, self.sent_at = key, time.monotonic()
+
+
 # ------------------------------------------------------------------ Weather
 
 # For the large clocks. weather.txt next to calendars.txt: a place on the first line ("Paris",
@@ -1847,6 +1974,7 @@ def main():
     hue = HueLink(mixer)
     plex = PlexLink()
     truenas = TrueNasLink()
+    torrents = TorrentLink()
     weather = WeatherLink()
     calendars, calendars_fetched, fetched_hash, calendar_hash = None, None, None, None
     github, github_fetched, github_busy = GitHub(), None, False
@@ -1867,6 +1995,7 @@ def main():
                 hue.sent, hue.fetched = None, 0.0
                 plex.sent, plex.next = None, 0.0
                 truenas.sent, truenas.next = None, 0.0
+                torrents.sent, torrents.next = None, 0.0
                 weather.sent, weather.next = None, 0.0
             # Stats (and the focused app) every 2 s, and right away when another app comes to the
             # front; the reply may ask to kill that app, open a meeting link or resend the calendars.
@@ -1894,6 +2023,8 @@ def main():
                 truenas.next = 0.0
             if 'plex' in hue.opened:
                 plex.next = 0.0
+            if 'torrents' in hue.opened:
+                torrents.next = 0.0
             if 'monitor' in hue.opened:
                 stats.gpu_at = 0.0
             if 'github' in hue.opened:
@@ -1961,6 +2092,7 @@ def main():
             hue.update()
             plex.update()
             truenas.update()
+            torrents.update()
             weather.update()
         except (OSError, ValueError) as e:
             log('update failed:', e)
